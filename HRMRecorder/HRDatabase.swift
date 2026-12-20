@@ -278,7 +278,8 @@ final class HRDatabase {
                        rr: [Int],
                        contact: Bool?,
                        energyKJ: Int?,
-                       deviceID: String? = nil) {
+                       deviceID: String? = nil,
+                       onSaved: ((Date) -> Void)? = nil) {
         queue.async {
             guard let stmt = self.insertStmt else { return }
             sqlite3_reset(stmt)
@@ -307,7 +308,10 @@ final class HRDatabase {
             } else {
                 sqlite3_bind_null(stmt, 7)
             }
-            sqlite3_step(stmt)
+            if sqlite3_step(stmt) == SQLITE_DONE, let onSaved {
+                let savedAt = Date()
+                DispatchQueue.main.async { onSaved(savedAt) }
+            }
         }
     }
 

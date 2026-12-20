@@ -468,16 +468,23 @@ struct SessionsView: View {
                 }
             }
 
-            if hr.isRecording {
-                Section {
+            Section {
+                NavigationLink {
+                    LiveDiagnosticsView(log: hr.liveDiagnostics)
+                } label: {
+                    Label("Live Activity Diagnostics", systemImage: "waveform.path.ecg")
+                }
+                if hr.isRecording {
                     Button {
                         hr.restartLiveActivity()
                     } label: {
                         Label("Restart Live Activity", systemImage: "arrow.clockwise.circle")
                     }
-                } header: {
-                    Text("Live Activity")
-                } footer: {
+                }
+            } header: {
+                Text("Live Activity")
+            } footer: {
+                if hr.isRecording {
                     Text("If the lock-screen activity has hung or you swiped it away, use this to re-summon it for the current session. Recording is not interrupted.")
                 }
             }
