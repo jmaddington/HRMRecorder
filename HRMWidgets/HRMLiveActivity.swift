@@ -31,7 +31,8 @@ struct HRMLiveActivity: Widget {
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    Label("\(context.state.bpm)", systemImage: "heart.fill")
+                    Label(displayBPM(context), systemImage: "heart.fill")
+                        .opacity(context.isStale ? 0.45 : 1)
                         .font(.title2.bold().monospacedDigit())
                         .foregroundStyle(.red)
                 }
@@ -43,27 +44,30 @@ struct HRMLiveActivity: Widget {
                         .frame(maxWidth: 64)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "sensor.tag.radiowaves.forward")
-                        Text(context.state.deviceName).lineLimit(1)
-                        if let extra = secondarySummary(context.state.secondaryBPMs) {
-                            Text(extra).monospacedDigit()
+                    VStack(spacing: 3) {
+                        Freshness(context: context)
+                        HStack(spacing: 6) {
+                            Image(systemName: "sensor.tag.radiowaves.forward")
+                            Text(context.state.deviceName).lineLimit(1)
+                            if !context.isStale, let extra = secondarySummary(context.state.secondaryBPMs) {
+                                Text(extra).monospacedDigit()
+                            }
+                            Spacer()
+                            batteryBadge(context.state.lowestBatteryPercent)
+                            contactBadge(context.state.sensorContact)
                         }
-                        Spacer()
-                        batteryBadge(context.state.lowestBatteryPercent)
-                        contactBadge(context.state.sensorContact)
+                        .font(.caption)
+                        .foregroundStyle(Color.white.opacity(0.75))
                     }
-                    .font(.caption)
-                    .foregroundStyle(Color.white.opacity(0.75))
                 }
             } compactLeading: {
                 Image(systemName: "heart.fill").foregroundStyle(.red)
             } compactTrailing: {
-                Text("\(context.state.bpm)")
+                Text(context.isStale ? "—" : displayBPM(context))
                     .monospacedDigit()
                     .foregroundStyle(.white)
             } minimal: {
-                Text("\(context.state.bpm)").monospacedDigit().foregroundStyle(.red)
+                Text(context.isStale ? "—" : displayBPM(context)).monospacedDigit().foregroundStyle(.red)
             }
             .keylineTint(.red)
         }
@@ -88,6 +92,33 @@ struct HRMLiveActivity: Widget {
     }
 }
 
+private func displayBPM(_ context: ActivityViewContext<HRMActivityAttributes>) -> String {
+    context.state.lastUpdate == .distantPast ? "—" : String(context.state.bpm)
+}
+
+private struct Freshness: View {
+    let context: ActivityViewContext<HRMActivityAttributes>
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if context.state.lastUpdate == .distantPast {
+                Text("Waiting for sensor")
+            } else {
+                Text(context.isStale ? "Stale • last reading" : "Updated")
+                Text(context.state.lastUpdate, format: .dateTime.hour().minute().second())
+                if context.isStale {
+                    Text("• age")
+                    Text(context.state.lastUpdate, style: .timer)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .font(.caption2.monospacedDigit())
+        .foregroundStyle(context.isStale ? Color.orange : Color.white.opacity(0.75))
+        .lineLimit(1)
+    }
+}
+
 /// Lock-screen / banner presentation. Foreground tones are explicit white
 /// shades (not `.primary`/`.secondary`) so the always-dark background tint
 /// can never resolve to dark-on-dark when the user is in light mode.
@@ -99,7 +130,8 @@ struct LockScreenHRView: View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: "heart.fill")
                     .foregroundStyle(.red)
-                Text("\(context.state.bpm)")
+                Text(displayBPM(context))
+                    .opacity(context.isStale ? 0.45 : 1)
                     .font(.system(size: 44, weight: .bold, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(.white)
@@ -117,10 +149,11 @@ struct LockScreenHRView: View {
                         .multilineTextAlignment(.trailing)
                 }
             }
+            Freshness(context: context)
             HStack(spacing: 6) {
                 Image(systemName: "sensor.tag.radiowaves.forward")
                 Text(context.state.deviceName).lineLimit(1)
-                if let extra = secondarySummary(context.state.secondaryBPMs) {
+                if !context.isStale, let extra = secondarySummary(context.state.secondaryBPMs) {
                     Text(extra).monospacedDigit()
                 }
                 Spacer()

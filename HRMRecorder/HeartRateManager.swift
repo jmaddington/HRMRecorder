@@ -145,10 +145,10 @@ final class HeartRateManager: NSObject, ObservableObject {
     /// Best-effort glanceable UI — its failures never affect capture.
     private let liveActivity = LiveActivityController()
 
-    /// A presentable strap name for the Live Activity (`deviceName` is "—"
-    /// until a strap connects, e.g. during an early session resume).
-    private var liveActivityDeviceName: String {
-        deviceName == "—" ? "Heart-Rate Strap" : deviceName
+    var liveDiagnostics: LiveDiagnostics { liveActivity.diagnostics }
+
+    func refreshLiveActivity() {
+        if isRecording { liveActivity.reconcile(foreground: true) }
     }
 
     /// Strong references to peripherals seen while scanning; CoreBluetooth
@@ -350,14 +350,7 @@ final class HeartRateManager: NSObject, ObservableObject {
         sessionStartedAt = Date()
         isRecording = true
         persistDeviceInfo()                               // capture identity if already connected
-        if #available(iOS 16.2, *) {
-            liveActivity.start(deviceName: liveActivityDeviceName,
-                               sessionStartedAt: sessionStartedAt ?? Date(),
-                               bpm: heartRate, contact: sensorContact,
-                               lowestBatteryPercent: lowestConnectedBattery())
-        } else {
-            NSLog("[LiveActivity] iOS < 16.2 — Live Activity unavailable on this device")
-        }
+        liveActivity.begin(id: id, start: sessionStartedAt ?? Date())
         refreshIdleTimer()                                // keep screen awake while recording
     }
 
@@ -379,13 +372,7 @@ final class HeartRateManager: NSObject, ObservableObject {
     /// recording. BLE capture, the DB session, and the sync cursor are
     /// untouched.
     func restartLiveActivity() {
-        guard isRecording, let startedAt = sessionStartedAt else { return }
-        if #available(iOS 16.2, *) {
-            liveActivity.restart(deviceName: liveActivityDeviceName,
-                                 sessionStartedAt: startedAt,
-                                 bpm: heartRate, contact: sensorContact,
-                                 lowestBatteryPercent: lowestConnectedBattery())
-        }
+        if isRecording { liveActivity.restart() }
     }
 
     /// Idle-timer policy: hold the screen awake while recording OR while
@@ -433,11 +420,7 @@ final class HeartRateManager: NSObject, ObservableObject {
         isRecording = true
         sessionStartedAt = s.startedAt
         sessionSampleCount = s.sampleCount
-        if #available(iOS 16.2, *) {
-            liveActivity.adopt(deviceName: liveActivityDeviceName,
-                               sessionStartedAt: s.startedAt,
-                               bpm: heartRate, contact: sensorContact)
-        }
+        liveActivity.begin(id: id, start: s.startedAt, restoring: true)
         refreshIdleTimer()
     }
 
@@ -817,21 +800,30 @@ extension HeartRateManager: CBPeripheralDelegate {
             // several straps stays attributable in the CSV. Single-strap
             // output is unchanged: export COALESCEs the devices row over the
             // session row to the same identity (first 12 cols byte-identical).
+            liveDiagnostics.sensor = now
             db.insertSample(sessionID: sid, date: now, bpm: bpm,
                             rr: rr, contact: contact, energyKJ: energyKJ,
-                            deviceID: devID.uuidString)
+                            deviceID: devID.uuidString) { [weak self] savedAt in
+                guard let self, self.sessionID == sid else { return }
+                self.liveDiagnostics.saved = savedAt
+            }
             sessionSampleCount += 1
             samplesSinceSyncTrigger += 1
             if samplesSinceSyncTrigger >= syncSampleThreshold {
                 samplesSinceSyncTrigger = 0
                 onSampleThreshold?()                       // non-blocking nudge
             }
-            if #available(iOS 16.2, *), devID == primaryDeviceID {
-                liveActivity.update(bpm: bpm, contact: contact, now: now,
-                                    secondaryBPMs: secondaryDevices
-                                        .map(\.heartRate).filter { $0 > 0 },
-                                    lowestBatteryPercent: lowestConnectedBattery())
-            }
+            // Only change the display source. Never change sample attribution.
+            let fresh = devices.values.filter {
+                $0.state == .connected && now.timeIntervalSince($0.lastUpdate ?? .distantPast) < 15
+            }.sorted { $0.name < $1.name }
+            let source = fresh.first { $0.id == primaryDeviceID } ?? fresh.first
+            guard let source, source.id == devID else { return }
+            let others = fresh.filter { $0.id != devID }.map(\.heartRate).filter { $0 > 0 }
+            liveActivity.update(.init(bpm: bpm, sensorContact: contact,
+                                      deviceName: source.name, lastUpdate: now,
+                                      secondaryBPMs: others.isEmpty ? nil : others,
+                                      lowestBatteryPercent: lowestConnectedBattery()))
         }
     }
 }

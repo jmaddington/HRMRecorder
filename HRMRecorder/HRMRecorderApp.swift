@@ -24,6 +24,7 @@ struct HRMRecorderApp: App {
             // or another scene-phase transition cleared it.
             if phase == .active {
                 model.hr.refreshIdleTimer()
+                model.hr.refreshLiveActivity()
             }
         }
     }
