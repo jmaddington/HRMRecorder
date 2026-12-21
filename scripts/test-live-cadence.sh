@@ -32,6 +32,18 @@ check(2)
 next = old
 next.deviceName = "B"
 check(2)
+let start = Date(timeIntervalSince1970: 1000)
+let deadline = start.addingTimeInterval(LiveCadence.restartInterval)
+func due(_ seconds: Double, active: Bool = true, retry: Double = 0) -> Bool {
+    LiveCadence.restartDue(now: start.addingTimeInterval(seconds), deadline: deadline,
+                           active: active, retryAfter: start.addingTimeInterval(retry))
+}
+precondition(!due(899.99))
+precondition(due(900))
+precondition(!due(1800, active: false))
+precondition(due(1800))
+precondition(!due(929, retry: 930))
+precondition(due(930, retry: 930))
 print("Live Activity cadence checks passed")
 SWIFT
 swiftc "$tmp/Attributes.swift" HRMRecorder/LiveCadence.swift "$tmp/main.swift" -o "$tmp/check"

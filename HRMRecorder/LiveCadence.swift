@@ -1,6 +1,12 @@
 import Foundation
 
 enum LiveCadence {
+    static let restartInterval: TimeInterval = 15 * 60
+
+    static func restartDue(now: Date, deadline: Date, active: Bool, retryAfter: Date) -> Bool {
+        active && now >= deadline && now >= retryAfter
+    }
+
     static func interval(previous: HRMActivityAttributes.ContentState?,
                          next: HRMActivityAttributes.ContentState,
                          retry: Bool) -> TimeInterval {

@@ -18,21 +18,48 @@ final class LiveActivityController {
     private var stalledSince: Date?
     private let dismissalKey = "liveActivity.dismissedSession"
 
+    private let startKey = "liveActivity.attached"
+    private var restartAt = Date.distantFuture
+    private var wakeup: Task<Void, Never>?
+
     func begin(id: String, start: Date, restoring: Bool = false) {
         session = (id, start)
         diagnostics.begin(restoring: restoring)
         if !restoring { UserDefaults.standard.removeObject(forKey: dismissalKey) }
+        let saved = UserDefaults.standard.dictionary(forKey: startKey)
         if restoring, let existing = Live.activities.first(where: {
             abs($0.attributes.sessionStartedAt.timeIntervalSince(start)) < 1 &&
             ($0.activityState == .active || $0.activityState == .stale)
         }) {
             latest = existing.content.state
-            attach(existing)
+            let previous = saved?["activity"] as? String == existing.id ? saved?["start"] as? Date : nil
+            attach(existing, started: previous ?? Date())
+        } else if restoring, saved?["session"] as? String == id {
+            // A swipe while the process was gone has no observer callback.
+            UserDefaults.standard.set(id, forKey: dismissalKey)
+            diagnostics.event("Previously attached activity missing • manual restart available")
         }
         reconcile()
     }
 
-    private func attach(_ live: Live) {
+    // Samples and scene activation also check the deadline. This wakeup
+    // covers a quiet strap while the app remains on screen.
+    private func scheduleCheck(at deadline: Date) {
+        wakeup?.cancel()
+        wakeup = Task { @MainActor [weak self] in
+            let delay = max(0, deadline.timeIntervalSinceNow)
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.reconcile()
+        }
+    }
+
+    private func attach(_ live: Live, started: Date) {
+        guard let session else { return }
+        UserDefaults.standard.set(["session": session.id, "activity": live.id,
+                                   "start": started] as [String: Any], forKey: startKey)
+        restartAt = started.addingTimeInterval(LiveCadence.restartInterval)
+        scheduleCheck(at: restartAt)
         activity = live
         diagnostics.state = String(describing: live.activityState)
         diagnostics.event("Attached • " + diagnostics.state)
@@ -56,6 +83,10 @@ final class LiveActivityController {
     }
 
     private func detach() {
+        wakeup?.cancel()
+        wakeup = nil
+        restartAt = .distantFuture
+        UserDefaults.standard.removeObject(forKey: startKey)
         observers.forEach { $0.cancel() }
         observers.removeAll()
         pending?.cancel()
@@ -100,6 +131,37 @@ final class LiveActivityController {
         return ActivityContent(state: reading, staleDate: deadline)
     }
 
+    // Keep the current display and observers if the request fails.
+    private func requestActivity(start: Date, reading: Reading, fresh: Bool,
+                                 now: Date, scheduled: Bool) -> Bool {
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else {
+            diagnostics.state = "Disabled"
+            diagnostics.event("Live Activities disabled")
+            return false
+        }
+        do {
+            let replacement = try Live.request(attributes: .init(sessionStartedAt: start),
+                                               content: content(reading), pushType: nil)
+            if activity?.activityState == .dismissed {
+                Task { await replacement.end(nil, dismissalPolicy: .immediate) }
+                reconcile()
+                return true
+            }
+            if activity != nil {
+                diagnostics.event(scheduled ? "15-minute restart" : "Replacing stalled activity")
+                retire()
+            }
+            submitted = fresh ? reading : nil
+            attempted = fresh ? now : nil
+            attach(replacement, started: now)
+            return true
+        } catch {
+            if activity == nil { diagnostics.state = "Request failed" }
+            diagnostics.event("Request failed • " + String(describing: (error as NSError).code))
+            return false
+        }
+    }
+
     /// Called on samples, foreground transitions and lifecycle changes.
     func reconcile(foreground: Bool = false) {
         guard let session else { return }
@@ -130,10 +192,10 @@ final class LiveActivityController {
         let reading = current ?? Reading(bpm: 0, sensorContact: nil,
                                                deviceName: "Heart-Rate Strap", lastUpdate: .distantPast)
         let active = UIApplication.shared.applicationState == .active
-        if let live = activity {
-            guard fresh else { return }
-            // A returned update isn't proof that the widget rendered it.
-            // Only replace after sustained content lag with fresh BLE data.
+        let due = LiveCadence.restartDue(now: now, deadline: restartAt,
+                                         active: active, retryAfter: retryAfter)
+        var stalled = false
+        if let live = activity, fresh {
             let lag = now.timeIntervalSince(live.content.state.lastUpdate)
             if lag >= 15, attempted != nil {
                 if stalledSince == nil {
@@ -143,33 +205,18 @@ final class LiveActivityController {
             } else {
                 stalledSince = nil
             }
-            if let since = stalledSince, now.timeIntervalSince(since) >= 30,
-               active, now >= retryAfter {
-                diagnostics.event("Replacing stalled activity")
-                retire()
+            if let since = stalledSince {
+                stalled = now.timeIntervalSince(since) >= 30
             }
         }
-        guard let live = activity else {
-            guard active else { diagnostics.state = "Awaiting foreground"; return }
-            guard now >= retryAfter else { return }
+        if !active, activity == nil { diagnostics.state = "Awaiting foreground" }
+        if active, now >= retryAfter, activity == nil || due || stalled {
             retryAfter = now.addingTimeInterval(30)
-            guard ActivityAuthorizationInfo().areActivitiesEnabled else {
-                diagnostics.state = "Disabled"
-                diagnostics.event("Live Activities disabled")
-                return
-            }
-            do {
-                let live = try Live.request(attributes: .init(sessionStartedAt: session.start),
-                                            content: content(reading), pushType: nil)
-                submitted = fresh ? reading : nil
-                attempted = fresh ? now : nil
-                attach(live)
-            } catch {
-                diagnostics.state = "Request failed"
-                diagnostics.event("Request failed • " + String(describing: (error as NSError).code))
-            }
-            return
+            if requestActivity(start: session.start, reading: reading, fresh: fresh,
+                               now: now, scheduled: due) { return }
+            if due { scheduleCheck(at: retryAfter) }
         }
+        guard let live = activity, fresh else { return }
 
         let elapsed = now.timeIntervalSince(attempted ?? .distantPast)
         let interval = LiveCadence.interval(previous: submitted, next: reading,
