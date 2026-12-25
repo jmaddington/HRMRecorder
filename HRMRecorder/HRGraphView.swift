@@ -17,6 +17,18 @@ struct HRGraphChart: View {
     let bucketSeconds: Double
     @Binding var viewport: HRGraphViewport?
     @Binding var scrollPositionDate: Date
+    /// Time under the user's finger while they hold the chart; nil otherwise.
+    @Binding var selectedDate: Date?
+    /// Raw reading nearest a time, within a tolerance. Called off the main thread.
+    let findReading: (Date, TimeInterval) -> HRDatabase.Reading?
+
+    /// What the held finger is pointing at. `reading` is nil over a recording gap.
+    private struct Inspection {
+        let touched: Date
+        let reading: HRDatabase.Reading?
+    }
+    @State private var inspection: Inspection?
+    @State private var lookupInFlight = false
 
     // AIDEV-NOTE: HRGRAPH-PINCH01 — pinch base is @GestureState (jmdash FIX-B): captured on the
     // gesture's first frame, auto-reset by SwiftUI on end AND cancel, so a cancelled pinch can
@@ -25,10 +37,71 @@ struct HRGraphChart: View {
 
     var body: some View {
         VStack(spacing: 12) {
+            header
             chart
             legend
         }
         .padding(.vertical, 4)
+        .onChange(of: selectedDate) { _, _ in inspect() }
+    }
+
+    /// Exact reading while the chart is held, otherwise the span on screen. Both
+    /// are always laid out so the chart doesn't move under the finger.
+    private var header: some View {
+        ZStack(alignment: .leading) {
+            headerLines(visibleSpanLabel, Text("Touch and hold for exact readings"))
+                .opacity(inspection == nil ? 1 : 0)
+                .accessibilityHidden(inspection != nil)
+            headerLines(inspection?.reading.map { "\($0.bpm) bpm" } ?? "No reading",
+                        Text(inspection?.reading?.date ?? inspection?.touched ?? .distantPast,
+                             format: .dateTime.weekday().month().day().year().hour().minute().second()))
+                .opacity(inspection == nil ? 0 : 1)
+                .accessibilityHidden(inspection == nil)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("graphHeader")
+    }
+
+    private func headerLines(_ title: String, _ detail: Text) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.headline)
+            detail
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .monospacedDigit()
+        .lineLimit(1)
+        .minimumScaleFactor(0.6)
+    }
+
+    private var visibleSpanLabel: String {
+        let span = viewport?.visibleRange ?? degenerateXDomain
+        return (span.lowerBound..<span.upperBound).formatted(date: .abbreviated, time: .shortened)
+    }
+
+    // AIDEV-NOTE: HRGRAPH-HOLD01 — plotted points are bucket averages, so the exact value comes from
+    // the DB. One lookup at a time: drags coalesce to the newest position instead of queueing reads.
+    private func inspect() {
+        guard let target = selectedDate else {
+            inspection = nil
+            return
+        }
+        guard !lookupInFlight else { return }
+        lookupInFlight = true
+        let find = findReading
+        // About a fingertip on screen, and never narrower than one plotted point.
+        let tolerance = max(visibleDomainLength * 0.06, bucketSeconds)
+        DispatchQueue.global(qos: .userInteractive).async {
+            let reading = find(target, tolerance)
+            DispatchQueue.main.async {
+                lookupInFlight = false
+                guard let latest = selectedDate else { return }
+                inspection = Inspection(touched: target, reading: reading)
+                if latest != target { inspect() }
+            }
+        }
     }
 
     private var chart: some View {
@@ -68,8 +141,33 @@ struct HRGraphChart: View {
                     .symbolSize(run.count == 1 ? 40 : 12)
                 }
             }
+
+            if let inspection {
+                RuleMark(x: .value("Time", inspection.reading?.date ?? inspection.touched))
+                    .foregroundStyle(Color.secondary)
+                    .lineStyle(StrokeStyle(lineWidth: 1))
+                if let reading = inspection.reading {
+                    PointMark(
+                        x: .value("Time", reading.date),
+                        y: .value("Reading", Double(reading.bpm))
+                    )
+                    .foregroundStyle(Color.primary)
+                    .symbolSize(70)
+                }
+            }
         }
         .chartYAxisLabel("bpm")
+        // AIDEV-NOTE: HRGRAPH-AXIS01 — never use automatic X values here: Charts lays them out for the
+        // WHOLE scrollable span (1H over 2 years = ~70k labels) and hangs the main thread.
+        .chartXAxis {
+            AxisMarks(values: HRGraphAxis.ticks(around: viewport?.visibleRange ?? degenerateXDomain)) { _ in
+                AxisGridLine()
+                AxisTick()
+                AxisValueLabel(format: visibleDomainLength > 36 * 3600
+                               ? .dateTime.month(.abbreviated).day()
+                               : .dateTime.hour().minute())
+            }
+        }
         .chartYScale(domain: HRGraphSeries.yDomain(buckets))
         // Scrollable window only when there's something to scroll; the degenerate branch pins a
         // fixed domain around the lone bucket so it can never scroll out of view and render blank.
@@ -79,7 +177,9 @@ struct HRGraphChart: View {
             degenerateDomain: degenerateXDomain,
             scrollPosition: $scrollPositionDate,
             magnifyGesture: magnifyGesture))
+        .chartXSelection(value: $selectedDate)
         .frame(height: 300)
+        .accessibilityIdentifier("hrChart")
         // The chart writes scrollPositionDate as the user drags; clamp it back into the data
         // bounds and, if clamping moved it, write the clamped value back (converges immediately).
         // AIDEV-NOTE: HRGRAPH-SCROLL01 — epsilon guard skips no-op viewport writes (echoes from
@@ -167,8 +267,10 @@ private struct HRGraphViewportModifier<G: Gesture>: ViewModifier {
     let magnifyGesture: G
 
     func body(content: Content) -> some View {
-        if viewport != nil {
+        if let viewport {
             content
+                // Explicit: the loaded buckets may cover only part of the scrollable span.
+                .chartXScale(domain: viewport.dataStart...viewport.dataEnd)
                 .chartScrollableAxes(.horizontal)
                 .chartXVisibleDomain(length: visibleLength)
                 .chartScrollPosition(x: $scrollPosition)
@@ -182,26 +284,27 @@ private struct HRGraphViewportModifier<G: Gesture>: ViewModifier {
 
 // MARK: - Summary card
 
-/// Min / Avg / Max / Samples row computed from the loaded buckets (no extra query).
+/// Min / Avg / Max / Samples row computed from loaded buckets (no extra query).
+/// Shows dashes when there is nothing to summarize.
 struct HRGraphSummaryRow: View {
-    let summary: HRGraphSeries.Summary
+    let summary: HRGraphSeries.Summary?
 
     var body: some View {
         HStack(spacing: 12) {
-            stat("Min", "\(summary.minBPM)")
-            stat("Avg", String(format: "%.0f", summary.avgBPM))
-            stat("Max", "\(summary.maxBPM)")
-            stat("Samples", "\(summary.sampleCount)")
+            stat("Min", summary.map { "\($0.minBPM)" })
+            stat("Avg", summary.map { String(format: "%.0f", $0.avgBPM) })
+            stat("Max", summary.map { "\($0.maxBPM)" })
+            stat("Samples", summary.map { "\($0.sampleCount)" })
         }
         .padding(.vertical, 4)
     }
 
-    private func stat(_ title: String, _ value: String) -> some View {
+    private func stat(_ title: String, _ value: String?) -> some View {
         VStack(spacing: 4) {
             Text(title)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Text(value)
+            Text(value ?? "–")
                 .font(.system(size: 18, weight: .semibold))
                 .monospacedDigit()
         }
@@ -209,10 +312,11 @@ struct HRGraphSummaryRow: View {
     }
 }
 
-// MARK: - History graph (all sessions, trailing window)
+// MARK: - History graph (all sessions, scrollable)
 
-/// Whole-history HR graph behind the "Graphs" link: segmented trailing ranges
-/// anchored to now, spanning every session and strap.
+/// Whole-history HR graph behind the "Graphs" link, spanning every session and
+/// strap. The segmented range sets how much time fits on screen; it opens on the
+/// most recent recording and scrolls back to the first.
 struct HRHistoryGraphView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var hr: HeartRateManager
@@ -223,10 +327,11 @@ struct HRHistoryGraphView: View {
     @State private var loadedBucketSeconds: Double = 1
     @State private var viewport: HRGraphViewport?
     @State private var scrollPositionDate = Date()
+    @State private var selectedDate: Date?
     @State private var loadedOnce = false
-    /// Most recent sample overall — only fetched when the window is empty, to
-    /// hint the user toward a wider range.
-    @State private var latestSample: Date?
+    @State private var hasRecordings = false
+    /// Span `buckets` was fetched for (HRGRAPH-PAGE01).
+    @State private var loadedPage: Range<Date>?
     @State private var refreshTimer: Timer?
     @State private var loadGeneration = 0
     /// True while the newest-generation load is running; timer ticks skip
@@ -257,19 +362,25 @@ struct HRHistoryGraphView: View {
             }
 
             Section {
-                if buckets.isEmpty {
+                if !hasRecordings {
                     if loadedOnce { emptyState }
                 } else {
                     HRGraphChart(buckets: buckets,
                                  bucketSeconds: loadedBucketSeconds,
                                  viewport: $viewport,
-                                 scrollPositionDate: $scrollPositionDate)
+                                 scrollPositionDate: $scrollPositionDate,
+                                 selectedDate: $selectedDate,
+                                 findReading: { [db = model.db] date, tolerance in
+                                     db.nearestReading(to: date, within: tolerance, sessionID: nil)
+                                 })
                 }
             }
 
-            if let summary = HRGraphSeries.summarize(buckets) {
+            if hasRecordings {
                 Section("Summary") {
-                    HRGraphSummaryRow(summary: summary)
+                    HRGraphSummaryRow(summary: HRGraphSeries.summarize(
+                        HRGraphSeries.visible(buckets, in: viewport,
+                                              bucketSeconds: loadedBucketSeconds)))
                 }
             }
         }
@@ -296,6 +407,7 @@ struct HRHistoryGraphView: View {
             }
         }
         .onChange(of: range) { _, _ in reload(resetViewport: true) }
+        .onChange(of: viewport) { _, _ in loadPageIfNeeded() }
         // One extra reload when recording toggles, so the final samples of a
         // just-stopped session (or the first of a new one) appear promptly.
         .onChange(of: hr.isRecording) { _, _ in reload(resetViewport: false) }
@@ -306,22 +418,15 @@ struct HRHistoryGraphView: View {
             Image(systemName: "chart.xyaxis.line")
                 .font(.title2)
                 .foregroundStyle(.secondary)
-            Text(latestSample == nil ? "No recordings yet" : "No data in this range")
+            Text("No recordings yet")
                 .font(.subheadline.weight(.medium))
-            Text(emptyHint)
+            Text("Heart-rate graphs appear here after your first recording.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 24)
-    }
-
-    private var emptyHint: String {
-        if let latest = latestSample {
-            return "Most recent sample: \(latest.formatted(.relative(presentation: .named))). Try a wider range."
-        }
-        return "Heart-rate graphs appear here after your first recording."
     }
 
     // AIDEV-NOTE: HRGRAPH-LOAD01 — reads run off-main (HRDatabase serializes internally); a
@@ -335,49 +440,66 @@ struct HRHistoryGraphView: View {
         loadInFlight = true
         let db = model.db
         let selected = range
-        let to = Date()
-        let from = to.addingTimeInterval(-selected.windowSeconds)
+        let current = viewportNeedsReset ? nil : viewport
         DispatchQueue.global(qos: .userInitiated).async {
-            let rows = db.bucketedSamples(sessionID: nil, from: from, to: to,
+            var target: HRGraphViewport?
+            var page: Range<Date>?
+            var rows: [HRDatabase.HRBucket] = []
+            let extent = db.sampleExtent()
+            if let extent {
+                let fresh = HRGraphViewport(first: extent.first, last: extent.last, range: selected)
+                target = fresh.map { f in
+                    // Keep the user's zoom/scroll; a window at the newest data follows it (HRGRAPH-VP02).
+                    current?.withUpdatedBounds(dataStart: f.dataStart, dataEnd: f.dataEnd) ?? f
+                }
+                // No viewport means everything recorded sits in one bucket.
+                let span = target?.pageToLoad(for: selected)
+                    ?? extent.first..<extent.last.addingTimeInterval(1)
+                rows = db.bucketedSamples(sessionID: nil, from: span.lowerBound, to: span.upperBound,
                                           bucketSeconds: selected.bucketSeconds)
-            let extent = rows.isEmpty ? db.sampleExtent() : nil
+                page = span
+            }
             DispatchQueue.main.async {
                 guard generation == loadGeneration else { return }
                 loadInFlight = false
-                latestSample = extent?.last
-                apply(rows, bucketSeconds: selected.bucketSeconds,
-                      resetViewport: viewportNeedsReset)
+                hasRecordings = extent != nil
+                buckets = rows
+                loadedBucketSeconds = selected.bucketSeconds
+                loadedPage = page
+                apply(target, resetViewport: viewportNeedsReset)
                 viewportNeedsReset = false
                 loadedOnce = true
+                loadPageIfNeeded()   // the user may have scrolled on during the read
             }
         }
     }
 
-    private func apply(_ rows: [HRDatabase.HRBucket],
-                       bucketSeconds: Double,
-                       resetViewport: Bool) {
-        buckets = rows
-        loadedBucketSeconds = bucketSeconds
-        let fresh = HRGraphViewport(buckets: rows, bucketSeconds: bucketSeconds)
-        if !resetViewport, let current = viewport, let fresh = fresh {
-            // Live refresh: preserve the user's zoom/scroll (trailing-pinned
-            // windows keep following new data). See HRGRAPH-VP02.
-            let rebased = current.withUpdatedBounds(dataStart: fresh.dataStart,
-                                                    dataEnd: fresh.dataEnd)
-            viewport = rebased
-            scrollPositionDate = rebased.scrollPosition
-        } else {
-            viewport = fresh
-            if let vp = fresh { scrollPositionDate = vp.scrollPosition }
+    private func loadPageIfNeeded() {
+        guard !loadInFlight, let viewport, let loadedPage,
+              viewport.needsPage(beyond: loadedPage, for: range) else { return }
+        reload(resetViewport: false)
+    }
+
+    private func apply(_ target: HRGraphViewport?, resetViewport: Bool) {
+        var next = target
+        if !resetViewport, let live = viewport, let target {
+            // Rebase the viewport as it is NOW, not as it was when the read started.
+            next = live.withUpdatedBounds(dataStart: target.dataStart, dataEnd: target.dataEnd)
+        }
+        viewport = next
+        // Writing an unchanged position would stop a scroll that is still coasting.
+        if let next, abs(next.scrollPosition.timeIntervalSince(scrollPositionDate)) > 0.001 {
+            scrollPositionDate = next.scrollPosition
         }
     }
 
     // AIDEV-NOTE: HRGRAPH-TICK01 — gentle 5 s refresh, only while this screen is visible AND the
-    // scene is active AND a recording is on; ticks skip while a load is in flight (no queue pile-up).
+    // scene is active AND a recording is on; ticks skip while a load is in flight (no queue pile-up)
+    // or while the user holds the chart (the data must not slide under the finger).
     private func startRefreshTimer() {
         stopRefreshTimer()
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in
-            guard hr.isRecording, !loadInFlight else { return }
+            guard hr.isRecording, !loadInFlight, selectedDate == nil else { return }
             reload(resetViewport: false)
         }
     }
@@ -416,6 +538,7 @@ struct SessionGraphView: View {
     @State private var loadedBucketSeconds: Double = 1
     @State private var viewport: HRGraphViewport?
     @State private var scrollPositionDate = Date()
+    @State private var selectedDate: Date?
     @State private var loadedOnce = false
     @State private var shareURL: URL?
     @State private var refreshTimer: Timer?
@@ -468,7 +591,11 @@ struct SessionGraphView: View {
                     HRGraphChart(buckets: buckets,
                                  bucketSeconds: loadedBucketSeconds,
                                  viewport: $viewport,
-                                 scrollPositionDate: $scrollPositionDate)
+                                 scrollPositionDate: $scrollPositionDate,
+                                 selectedDate: $selectedDate,
+                                 findReading: { [db = model.db, id = session.id] date, tolerance in
+                                     db.nearestReading(to: date, within: tolerance, sessionID: id)
+                                 })
                 }
             }
 
@@ -597,7 +724,7 @@ struct SessionGraphView: View {
         stopRefreshTimer()
         guard session.endedAt == nil else { return }
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in
-            guard isActive, !loadInFlight else { return }
+            guard isActive, !loadInFlight, selectedDate == nil else { return }
             reload(resetViewport: false)
         }
     }

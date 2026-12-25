@@ -440,6 +440,44 @@ final class HRDatabase {
         }
     }
 
+    /// One recorded reading, exactly as stored.
+    struct Reading: Equatable {
+        let date: Date
+        let bpm: Int
+    }
+
+    /// The raw reading closest to `date`, or nil if none lies within `tolerance` seconds.
+    /// AIDEV-NOTE: HRGRAPH-READ01 — two LIMIT 1 seeks on idx_samples_ts. The unary + on session_id
+    /// keeps SQLite off idx_samples_session, which would scan and sort the entire session.
+    func nearestReading(to date: Date, within tolerance: TimeInterval,
+                        sessionID: String?) -> Reading? {
+        let target = date.timeIntervalSince1970
+        return queue.sync {
+            func seek(_ bounds: String, _ order: String, _ lo: Double, _ hi: Double) -> Reading? {
+                let filter = sessionID == nil ? "" : " AND +session_id = ?"
+                let sql = "SELECT ts, bpm FROM samples WHERE \(bounds)\(filter) ORDER BY ts \(order) LIMIT 1;"
+                var stmt: OpaquePointer?
+                defer { sqlite3_finalize(stmt) }
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                    NSLog("[HRMRecorder] nearest reading query failed to prepare [HRGRAPH-READ02]")
+                    return nil
+                }
+                sqlite3_bind_double(stmt, 1, lo)
+                sqlite3_bind_double(stmt, 2, hi)
+                if let sid = sessionID { sqlite3_bind_text(stmt, 3, sid, -1, SQLITE_TRANSIENT) }
+                guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+                return Reading(date: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 0)),
+                               bpm: Int(sqlite3_column_int(stmt, 1)))
+            }
+            let before = seek("ts >= ? AND ts <= ?", "DESC", target - tolerance, target)
+            let after = seek("ts > ? AND ts <= ?", "ASC", target, target + tolerance)
+            guard let before else { return after }
+            guard let after else { return before }
+            return date.timeIntervalSince(before.date) <= after.date.timeIntervalSince(date)
+                ? before : after
+        }
+    }
+
     /// First/last sample timestamps across all sessions — the cheapest "does
     /// any data exist, and when" probe, used by graph empty states. Two
     /// single-aggregate queries so SQLite's MIN/MAX index optimization can
